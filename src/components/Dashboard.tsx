@@ -134,6 +134,10 @@ export function Dashboard() {
   const [assignmentsLoading, setAssignmentsLoading] = useState(true);
   const [returnRecord, setReturnRecord] = useState<Entry | null>(null);
   const [inventoryRevision, setInventoryRevision] = useState(0);
+  const [locationRevision, setLocationRevision] = useState(0);
+  const notifyLocationsChanged = useCallback(() => {
+    setLocationRevision(previous => previous + 1);
+  }, []);
 
   // ── Selección múltiple ──
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
@@ -763,12 +767,12 @@ export function Dashboard() {
         {/* ══════════════════════════════
             PESTAÑA: DASHBOARD
         ══════════════════════════════ */}
-        {canViewDashboardAndReports && visitedMainTabs.has('dashboard') && <div hidden={visibleMainTab !== 'dashboard'}><Suspense fallback={<div role="status" className="p-5 text-sm text-gray-500">Cargando dashboard...</div>}><OperationsDashboard key={inventoryRevision} /></Suspense></div>}
+        {canViewDashboardAndReports && visitedMainTabs.has('dashboard') && <div hidden={visibleMainTab !== 'dashboard'}><Suspense fallback={<div role="status" className="p-5 text-sm text-gray-500">Cargando dashboard...</div>}><OperationsDashboard key={`${inventoryRevision}-${locationRevision}`} /></Suspense></div>}
 
         {/* ══════════════════════════════
             PESTAÑA: REPORTES
         ══════════════════════════════ */}
-        {canViewDashboardAndReports && visitedMainTabs.has('reportes') && <div hidden={visibleMainTab !== 'reportes'}><Suspense fallback={<div role="status" className="p-5 text-sm text-gray-500">Cargando reportes...</div>}><LocationReports key={inventoryRevision} /></Suspense></div>}
+        {canViewDashboardAndReports && visitedMainTabs.has('reportes') && <div hidden={visibleMainTab !== 'reportes'}><Suspense fallback={<div role="status" className="p-5 text-sm text-gray-500">Cargando reportes...</div>}><LocationReports key={`${inventoryRevision}-${locationRevision}`} /></Suspense></div>}
 
         {isAdmin && visitedMainTabs.has('auditoria') && <div hidden={visibleMainTab !== 'auditoria'}><PhysicalAuditPage /></div>}
 
@@ -1029,7 +1033,7 @@ export function Dashboard() {
         {visitedMainTabs.has('kitteo') && (
           <div hidden={visibleMainTab !== 'kitteo'} className="bg-white rounded-2xl shadow-sm border border-gray-100 overflow-hidden">
             <div className="p-6">
-              <KitteoPage key={inventoryRevision} />
+              <KitteoPage key={inventoryRevision} onLocationsChange={notifyLocationsChanged} />
             </div>
           </div>
         )}
@@ -1060,7 +1064,7 @@ export function Dashboard() {
             </div>
 
             <div className="p-6">
-              {visitedRackSubTabs.has('locaciones') && <div hidden={visibleRackSubTab !== 'locaciones'}><RacksPage key={inventoryRevision} onAssignmentsChange={fetchAssignedEntries} /></div>}
+              {visitedRackSubTabs.has('locaciones') && <div hidden={visibleRackSubTab !== 'locaciones'}><RacksPage key={inventoryRevision} onAssignmentsChange={fetchAssignedEntries} onLocationsChange={notifyLocationsChanged} /></div>}
               {visitedRackSubTabs.has('salidas') && <div hidden={visibleRackSubTab !== 'salidas'}><ExitsPage key={inventoryRevision} /></div>}
             </div>
           </div>

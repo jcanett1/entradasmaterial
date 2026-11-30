@@ -254,9 +254,10 @@ const RACK_COLORS: Record<string, { bg: string; border: string; text: string; ba
 ════════════════════════════════════════════════════ */
 interface RacksPageProps {
   onAssignmentsChange?: () => void | Promise<void>;
+  onLocationsChange?: () => void;
 }
 
-export function RacksPage({ onAssignmentsChange }: RacksPageProps) {
+export function RacksPage({ onAssignmentsChange, onLocationsChange }: RacksPageProps) {
   const { userProfile, loading: authLoading } = useAuth();
   const userDisplayName = userProfile?.nombre_completo || userProfile?.email || '';
   const [locations, setLocations] = useState<Location[]>([]);
@@ -892,6 +893,7 @@ export function RacksPage({ onAssignmentsChange }: RacksPageProps) {
       setSelectedRack(rack);
       setSearchTerm('');
       setCreateLocationOpen(false);
+      onLocationsChange?.();
     } catch (error) {
       console.error('Error creando locación:', error);
       setCreateLocationError(error instanceof Error ? error.message : 'No se pudo guardar la locación.');

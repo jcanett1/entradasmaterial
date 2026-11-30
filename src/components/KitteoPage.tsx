@@ -159,7 +159,11 @@ const RACK_COLORS: Record<string, { bg: string; border: string; text: string; ba
 const PAGE_SIZE = 30;
 const HIST_PAGE_SIZE = 25;
 
-export function KitteoPage() {
+interface KitteoPageProps {
+  onLocationsChange?: () => void;
+}
+
+export function KitteoPage({ onLocationsChange }: KitteoPageProps) {
   const { userProfile, userRol, isAdmin } = useAuth();
   const userDisplayName = userProfile?.nombre_completo || userProfile?.email || '';
   const canManageKitteoLocationStatus = userRol === 'admin' || userRol === 'supervisor';
@@ -500,6 +504,7 @@ export function KitteoPage() {
       setCurrentPage(1);
       setActiveView('locaciones');
       setCreateKitteoLocationOpen(false);
+      onLocationsChange?.();
     } catch (error) {
       console.error('Error creando locación KITTEO:', error);
       setCreateKitteoLocationError(error instanceof Error ? error.message : 'No se pudo guardar la locación KITTEO.');
@@ -541,6 +546,7 @@ export function KitteoPage() {
         return;
       }
 
+      onLocationsChange?.();
       await fetchLocations();
     } catch (error) {
       console.error('Error inesperado eliminando locación KITTEO:', error);
