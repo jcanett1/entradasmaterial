@@ -2,6 +2,7 @@ import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { supabase } from '@/lib/supabase';
 import { useAuth } from '@/contexts/AuthContext';
 import { PartsCatalogModal } from './PartsCatalogModal';
+import { canDeleteKitteoLocation } from '@/lib/kitteoLocationDeletePolicy';
 import {
   MapPin, Package, Search, Loader2, X, Save,
   RefreshCw, LogOut, Hash, Boxes, ClipboardList, Calendar,
@@ -165,6 +166,13 @@ export function KitteoPage() {
   const canLimitedUserChangeLocationStatus = userRol === 'contador' || userRol === 'operador';
   const locationHasAssignedParts = (location: KitteoLocation) =>
     (location.items?.length ?? 0) > 0 || Boolean(location.part_number?.trim());
+  const getLocationDeleteBlockedReason = (location: KitteoLocation) => {
+    if (locationsLoadError) return 'No se pueden validar los números de parte. Actualiza la pantalla.';
+    if (refreshing) return 'Espera a que termine la actualización de las locaciones.';
+    if (location.status !== 'disponible') return 'Solo se pueden eliminar locaciones con estado Disponible.';
+    if (!canDeleteKitteoLocation(location)) return 'No se puede eliminar: la locación tiene números de parte asignados.';
+    return null;
+  };
   const canEditLocationStatus = (location: KitteoLocation) =>
     canManageKitteoLocationStatus || (
       canLimitedUserChangeLocationStatus && (
@@ -192,6 +200,7 @@ export function KitteoPage() {
   const [locationsLoadError, setLocationsLoadError] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   const [statusSavingLocationId, setStatusSavingLocationId] = useState<number | null>(null);
+  const [deletingLocationId, setDeletingLocationId] = useState<number | null>(null);
   const [selectedRack, setSelectedRack] = useState<string>('ALL');
   const [selectedStatus, setSelectedStatus] = useState<'ALL' | 'disponible' | 'ocupado'>('ALL');
   const [searchTerm, setSearchTerm] = useState('');
@@ -496,6 +505,49 @@ export function KitteoPage() {
       setCreateKitteoLocationError(error instanceof Error ? error.message : 'No se pudo guardar la locación KITTEO.');
     } finally {
       setSavingKitteoLocation(false);
+    }
+  };
+
+  const handleDeleteKitteoLocation = async (location: KitteoLocation) => {
+    if (!isAdmin || getLocationDeleteBlockedReason(location) || deletingLocationId !== null) return;
+
+    const confirmed = window.confirm(
+      `¿Eliminar permanentemente la locación ${location.location_code}? Esta acción no se puede deshacer.`
+    );
+    if (!confirmed) return;
+
+    setDeletingLocationId(location.id);
+    try {
+      const { data, error } = await supabase
+        .from('kitteo_locations')
+        .delete()
+        .eq('id', location.id)
+        .eq('status', 'disponible')
+        .select('id');
+
+      if (error) {
+        console.error('Error eliminando locación KITTEO:', error);
+        const reason = error.code === '23503'
+          ? 'La locación conserva un historial asociado y no se puede eliminar.'
+          : error.message;
+        await fetchLocations();
+        alert(`No se pudo eliminar la locación ${location.location_code}: ${reason}`);
+        return;
+      }
+
+      if (!data?.length) {
+        await fetchLocations();
+        alert(`No se eliminó ${location.location_code}. Verifica que siga disponible y que tu usuario tenga permisos de administrador.`);
+        return;
+      }
+
+      await fetchLocations();
+    } catch (error) {
+      console.error('Error inesperado eliminando locación KITTEO:', error);
+      const reason = error instanceof Error ? error.message : 'Ocurrió un error inesperado.';
+      alert(`No se pudo eliminar la locación ${location.location_code}: ${reason}`);
+    } finally {
+      setDeletingLocationId(null);
     }
   };
 
@@ -1512,6 +1564,7 @@ export function KitteoPage() {
                   const c = RACK_COLORS[loc.rack] ?? RACK_COLORS['1'];
                   const isOcupado = loc.status === 'ocupado';
                   const hasAssignedItems = (loc.items?.length ?? 0) > 0 || Boolean(loc.part_number);
+                  const deleteBlockedReason = getLocationDeleteBlockedReason(loc);
                   const primaryItem = loc.items?.[0];
                   const assignedBy = loc.registered_by ?? primaryItem?.registered_by;
                   const assignedAt = primaryItem?.assigned_at ?? loc.assigned_at;
@@ -1638,6 +1691,21 @@ export function KitteoPage() {
                             <Package className="h-4 w-4" />Asignar
                           </button>
                         )}
+                        {isAdmin && (
+                          <button
+                            type="button"
+                            onClick={() => void handleDeleteKitteoLocation(loc)}
+                            disabled={Boolean(deleteBlockedReason) || deletingLocationId !== null}
+                            aria-label={`Eliminar locación ${loc.location_code}`}
+                            title={deleteBlockedReason ?? 'Eliminar locación disponible sin artículos asignados'}
+                            className="inline-flex min-h-10 items-center justify-center gap-1.5 rounded-xl border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-700 transition-colors hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-red-50"
+                          >
+                            {deletingLocationId === loc.id
+                              ? <Loader2 className="h-4 w-4 animate-spin" />
+                              : <Trash2 className="h-4 w-4" />}
+                            {deletingLocationId === loc.id ? 'Eliminando...' : 'Eliminar locación'}
+                          </button>
+                        )}
                       </div>
                     </article>
                   );
@@ -1674,6 +1742,7 @@ export function KitteoPage() {
                         const isOcupado = loc.status === 'ocupado';
                         const hasAssignedItems = (loc.items?.length ?? 0) > 0 || Boolean(loc.part_number);
                         const primaryItem = loc.items?.[0];
+                        const deleteBlockedReason = getLocationDeleteBlockedReason(loc);
                         return (
                           <tr key={loc.id} className="border-b border-gray-100 last:border-0 hover:bg-orange-50/30 transition-colors"
                             style={{ background: idx % 2 === 0 ? '#ffffff' : '#fafafa' }}>
@@ -1783,31 +1852,48 @@ export function KitteoPage() {
                             </td>
                             {/* ── ACCIONES ── */}
                             <td className="px-4 py-3">
-                              {isOcupado || hasAssignedItems ? (
-                                <div className="flex flex-wrap items-center justify-center gap-1.5">
-                                  <button onClick={() => setDetailModal(loc)}
-                                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold border border-orange-200 bg-orange-50 text-orange-600 hover:bg-orange-100 transition-all whitespace-nowrap">
-                                    <ClipboardList className="h-3 w-3" />Ver partes
+                              <div className="flex flex-wrap items-center justify-center gap-1.5">
+                                {isOcupado || hasAssignedItems ? (
+                                  <>
+                                    <button onClick={() => setDetailModal(loc)}
+                                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold border border-orange-200 bg-orange-50 text-orange-600 hover:bg-orange-100 transition-all whitespace-nowrap">
+                                      <ClipboardList className="h-3 w-3" />Ver partes
+                                    </button>
+                                    {canManageKitteoLocationStatus && (
+                                      <>
+                                        <button onClick={() => void openPrecountModal(loc)}
+                                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold border border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100 transition-all whitespace-nowrap">
+                                          <ClipboardCheck className="h-3 w-3" />Preconteo
+                                        </button>
+                                        <button onClick={() => void openAdjustmentModal(loc)}
+                                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold border border-purple-200 bg-purple-50 text-purple-700 hover:bg-purple-100 transition-all whitespace-nowrap">
+                                          <CheckCircle2 className="h-3 w-3" />Revisar ajuste
+                                        </button>
+                                      </>
+                                    )}
+                                  </>
+                                ) : (
+                                  <button onClick={() => openAssignModal(loc)}
+                                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 transition-all">
+                                    <Package className="h-3 w-3" />Asignar
                                   </button>
-                                  {canManageKitteoLocationStatus && (
-                                    <>
-                                      <button onClick={() => void openPrecountModal(loc)}
-                                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold border border-blue-200 bg-blue-50 text-blue-700 hover:bg-blue-100 transition-all whitespace-nowrap">
-                                        <ClipboardCheck className="h-3 w-3" />Preconteo
-                                      </button>
-                                      <button onClick={() => void openAdjustmentModal(loc)}
-                                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold border border-purple-200 bg-purple-50 text-purple-700 hover:bg-purple-100 transition-all whitespace-nowrap">
-                                        <CheckCircle2 className="h-3 w-3" />Revisar ajuste
-                                      </button>
-                                    </>
-                                  )}
-                                </div>
-                              ) : (
-                                <button onClick={() => openAssignModal(loc)}
-                                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 transition-all">
-                                  <Package className="h-3 w-3" />Asignar
-                                </button>
-                              )}
+                                )}
+                                {isAdmin && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleDeleteKitteoLocation(loc)}
+                                    disabled={Boolean(deleteBlockedReason) || deletingLocationId !== null}
+                                    aria-label={`Eliminar locación ${loc.location_code}`}
+                                    title={deleteBlockedReason ?? 'Eliminar locación disponible sin artículos asignados'}
+                                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold border border-red-200 bg-red-50 text-red-700 hover:bg-red-100 transition-all whitespace-nowrap disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-red-50"
+                                  >
+                                    {deletingLocationId === loc.id
+                                      ? <Loader2 className="h-3 w-3 animate-spin" />
+                                      : <Trash2 className="h-3 w-3" />}
+                                    {deletingLocationId === loc.id ? 'Eliminando...' : 'Eliminar'}
+                                  </button>
+                                )}
+                              </div>
                             </td>
                           </tr>
                         );
