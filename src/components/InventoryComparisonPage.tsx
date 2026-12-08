@@ -15,6 +15,7 @@ import {
   Download,
   FileCheck2,
   FileSpreadsheet,
+  FileText,
   Info,
   ListFilter,
   Loader2,
@@ -26,6 +27,8 @@ import {
 } from 'lucide-react';
 import { useAuth } from '@/contexts/AuthContext';
 import { supabase } from '@/lib/supabase';
+import { downloadReportExcel, downloadReportPdf } from '@/lib/reportExport';
+import type { ReportCell, ReportDefinition } from '@/lib/reportExport';
 
 type CorporateRow = {
   sourceRowNumber: number;
@@ -1163,7 +1166,15 @@ export function InventoryComparisonPage() {
       </div>
 
       {comparisonTab === 'final_review' ? (
-        <FinalReviewView rows={finalReviewRows} hasSnapshot={Boolean(activeRun)} />
+        <FinalReviewView
+          rows={finalReviewRows}
+          hasSnapshot={Boolean(activeRun)}
+          reportContext={{
+            balanceFileName: imports.find(item => item.id === activeRun?.balance_import_id)?.file_name ?? 'Balance guardado',
+            auditName: activeRun?.physical_audit_name_snapshot ?? 'Sin conteo físico',
+            comparedAt: activeRun ? formatDate(activeRun.compared_at) : '—',
+          }}
+        />
       ) : (
       <>
       <section className="grid grid-cols-2 gap-3 lg:grid-cols-5">
@@ -1274,10 +1285,17 @@ const finalReviewStatusInfo: Record<FinalReviewStatus, { label: string; classNam
   not_audited: { label: 'Sin auditoría física', className: 'border-gray-200 bg-gray-50 text-gray-500' },
 };
 
-function FinalReviewView({ rows, hasSnapshot }: { rows: FinalReviewRow[]; hasSnapshot: boolean }) {
+type FinalReviewReportContext = {
+  balanceFileName: string;
+  auditName: string;
+  comparedAt: string;
+};
+
+function FinalReviewView({ rows, hasSnapshot, reportContext }: { rows: FinalReviewRow[]; hasSnapshot: boolean; reportContext: FinalReviewReportContext }) {
   const [search, setSearch] = useState('');
   const [filter, setFilter] = useState<FinalReviewFilter>('all');
   const [currentPage, setCurrentPage] = useState(1);
+  const [exporting, setExporting] = useState<'excel' | 'pdf' | null>(null);
 
   const reviewRows = rows;
 
@@ -1353,6 +1371,81 @@ function FinalReviewView({ rows, hasSnapshot }: { rows: FinalReviewRow[]; hasSna
     { key: 'pending', label: 'Pendientes / incompletos', count: counts.pending },
   ];
 
+  const differenceLabel = (row: FinalReviewRow) => row.finalStatus === 'difference' && row.difference !== null
+    ? `Sí (${formatDifference(row.difference)})`
+    : row.finalStatus === 'match' ? 'No' : finalReviewStatusInfo[row.finalStatus].label;
+
+  const exportReport = async (format: 'excel' | 'pdf') => {
+    if (filteredRows.length === 0) return;
+    setExporting(format);
+    try {
+      const filterLabel = reviewFilters.find(item => item.key === filter)?.label ?? 'Todos';
+      const matched = filteredRows.filter(row => row.finalStatus === 'match').length;
+      const different = filteredRows.filter(row => row.finalStatus === 'difference').length;
+      const pending = filteredRows.length - matched - different;
+      const report: ReportDefinition = {
+        fileName: 'revision_final_inventario',
+        sheetName: 'Revision final',
+        title: 'Revisión final de inventario',
+        subtitle: 'On Hand corporativo contra conteo almacén + KITTEO',
+        meta: [
+          { label: 'Balance', value: reportContext.balanceFileName },
+          { label: 'Auditoría', value: reportContext.auditName },
+          { label: 'Comparación', value: reportContext.comparedAt },
+          { label: 'Filtro', value: filterLabel },
+          { label: 'Artículos', value: filteredRows.length.toLocaleString('es-MX') },
+        ],
+        summary: [
+          { label: 'Artículos On Hand', value: filteredRows.length.toLocaleString('es-MX') },
+          { label: 'Sin diferencia', value: matched.toLocaleString('es-MX') },
+          { label: 'Con diferencia', value: different.toLocaleString('es-MX') },
+          { label: 'Pendientes / incompletos', value: pending.toLocaleString('es-MX') },
+        ],
+        notes: [
+          'Total almacén + KITTEO = conteo físico de la auditoría sumando las locaciones de almacén y de KITTEO.',
+          'La diferencia se calcula contra el On Hand corporativo solo cuando el conteo está completo; los conteos parciales o pendientes no concluyen diferencia.',
+          `Reporte generado desde el snapshot guardado el ${reportContext.comparedAt}.`,
+        ],
+        columns: [
+          { header: 'Inventory ID', excelWidth: 24, pdfWidth: 40 },
+          { header: 'Descripción', excelWidth: 48, pdfWidth: 92 },
+          { header: 'On Hand', excelWidth: 12, pdfWidth: 20, align: 'right' as const },
+          { header: 'Conteo almacén', excelWidth: 16, pdfWidth: 25, align: 'right' as const },
+          { header: 'Conteo KITTEO', excelWidth: 16, pdfWidth: 25, align: 'right' as const },
+          { header: 'Total almacén + KITTEO', excelWidth: 20, pdfWidth: 32, align: 'right' as const },
+          {
+            header: '¿Tiene diferencia?',
+            excelWidth: 26,
+            pdfWidth: 43,
+            textColor: (value: ReportCell) => {
+              const text = String(value ?? '');
+              if (text === 'No') return [4, 120, 87];
+              if (text.startsWith('Sí')) return [180, 83, 9];
+              return [100, 116, 139];
+            },
+          },
+        ],
+        rows: filteredRows.map(row => [
+          row.inventoryId,
+          row.description,
+          row.onHand,
+          row.warehouseCounted,
+          row.kitteoCounted,
+          row.totalCounted,
+          differenceLabel(row),
+        ]),
+      };
+
+      if (format === 'excel') await downloadReportExcel(report);
+      else await downloadReportPdf(report);
+    } catch (error) {
+      console.error('Error generando la revisión final:', error);
+      window.alert(error instanceof Error ? `No se pudo generar el reporte: ${error.message}` : 'No se pudo generar el reporte.');
+    } finally {
+      setExporting(null);
+    }
+  };
+
   return (
     <div className="space-y-4">
       <section className="flex flex-col justify-between gap-3 rounded-2xl border border-violet-100 bg-gradient-to-r from-violet-50 via-white to-indigo-50 p-5 sm:flex-row sm:items-center">
@@ -1361,7 +1454,11 @@ function FinalReviewView({ rows, hasSnapshot }: { rows: FinalReviewRow[]; hasSna
           <h2 className="mt-1 text-xl font-black tracking-tight text-gray-900">Revisión final de On Hand</h2>
           <p className="mt-1 text-xs leading-5 text-gray-600">Solo incluye los artículos del balance corporativo. Total contado = almacén + KITTEO; diferencia = total contado − On Hand.</p>
         </div>
-        <button type="button" onClick={downloadCsv} disabled={filteredRows.length === 0} className="inline-flex flex-shrink-0 items-center justify-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-bold text-emerald-700 hover:bg-emerald-100 disabled:opacity-40"><Download className="h-4 w-4" />Descargar revisión CSV</button>
+        <div className="flex flex-shrink-0 flex-wrap gap-2">
+          <button type="button" onClick={() => void exportReport('excel')} disabled={filteredRows.length === 0 || exporting !== null} className="inline-flex items-center justify-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs font-bold text-emerald-700 hover:bg-emerald-100 disabled:opacity-40">{exporting === 'excel' ? <Loader2 className="h-4 w-4 animate-spin" /> : <FileSpreadsheet className="h-4 w-4" />}{exporting === 'excel' ? 'Generando…' : 'Excel'}</button>
+          <button type="button" onClick={() => void exportReport('pdf')} disabled={filteredRows.length === 0 || exporting !== null} className="inline-flex items-center justify-center gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-bold text-red-700 hover:bg-red-100 disabled:opacity-40">{exporting === 'pdf' ? <Loader2 className="h-4 w-4 animate-spin" /> : <FileText className="h-4 w-4" />}{exporting === 'pdf' ? 'Generando…' : 'PDF'}</button>
+          <button type="button" onClick={downloadCsv} disabled={filteredRows.length === 0} className="inline-flex items-center justify-center gap-2 rounded-lg border border-gray-200 bg-white px-3 py-2 text-xs font-bold text-gray-600 hover:bg-gray-50 disabled:opacity-40"><Download className="h-4 w-4" />CSV</button>
+        </div>
       </section>
 
       <section className="grid grid-cols-2 gap-3 xl:grid-cols-4">
@@ -1417,6 +1514,18 @@ function FinalReviewView({ rows, hasSnapshot }: { rows: FinalReviewRow[]; hasSna
           <span>Mostrando <strong className="text-gray-700">{formatNumber(firstVisibleRow)}–{formatNumber(lastVisibleRow)}</strong> de <strong className="text-gray-700">{formatNumber(filteredRows.length)}</strong> artículos On Hand</span>
           {pageCount > 1 && <div className="flex items-center gap-2"><button type="button" aria-label="Página anterior de revisión final" disabled={safePage === 1} onClick={() => setCurrentPage(page => Math.max(1, page - 1))} className="grid h-7 w-7 place-items-center rounded border border-gray-200 bg-white text-violet-600 disabled:opacity-40"><ChevronLeft className="h-4 w-4" /></button><span>Página <strong>{safePage}</strong> de <strong>{pageCount}</strong></span><button type="button" aria-label="Página siguiente de revisión final" disabled={safePage === pageCount} onClick={() => setCurrentPage(page => Math.min(pageCount, page + 1))} className="grid h-7 w-7 place-items-center rounded border border-gray-200 bg-white text-violet-600 disabled:opacity-40"><ChevronRight className="h-4 w-4" /></button></div>}
           <span className="inline-flex items-center gap-1.5"><FileCheck2 className="h-3.5 w-3.5 text-violet-400" />El resultado corresponde al snapshot seleccionado</span>
+        </div>
+      </section>
+
+      <section className="flex flex-col justify-between gap-4 rounded-2xl border border-violet-100 bg-gradient-to-r from-violet-50 via-white to-indigo-50 p-5 shadow-sm sm:flex-row sm:items-center">
+        <div className="min-w-0">
+          <p className="text-[10px] font-extrabold uppercase tracking-[.16em] text-violet-700">Reporte para enviar</p>
+          <h3 className="mt-1 text-lg font-black tracking-tight text-gray-900">Descargar revisión final</h3>
+          <p className="mt-1 max-w-2xl text-xs leading-5 text-gray-600">Excel o PDF con Inventory ID, Descripción, On Hand, Conteo almacén, Conteo KITTEO, Total almacén + KITTEO y ¿Tiene diferencia? de los <strong className="text-gray-800">{filteredRows.length.toLocaleString('es-MX')}</strong> artículos visibles.</p>
+        </div>
+        <div className="flex flex-shrink-0 flex-wrap gap-2">
+          <button type="button" onClick={() => void exportReport('excel')} disabled={filteredRows.length === 0 || exporting !== null} className="inline-flex items-center justify-center gap-2 rounded-lg bg-emerald-600 px-4 py-2.5 text-xs font-extrabold text-white shadow-sm hover:bg-emerald-700 disabled:opacity-40">{exporting === 'excel' ? <Loader2 className="h-4 w-4 animate-spin" /> : <FileSpreadsheet className="h-4 w-4" />}{exporting === 'excel' ? 'Generando…' : 'Descargar Excel'}</button>
+          <button type="button" onClick={() => void exportReport('pdf')} disabled={filteredRows.length === 0 || exporting !== null} className="inline-flex items-center justify-center gap-2 rounded-lg bg-red-600 px-4 py-2.5 text-xs font-extrabold text-white shadow-sm hover:bg-red-700 disabled:opacity-40">{exporting === 'pdf' ? <Loader2 className="h-4 w-4 animate-spin" /> : <FileText className="h-4 w-4" />}{exporting === 'pdf' ? 'Generando…' : 'Descargar PDF'}</button>
         </div>
       </section>
 

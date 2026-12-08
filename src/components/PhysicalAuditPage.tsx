@@ -8,6 +8,8 @@ import {
   ClipboardCheck,
   Clock3,
   Eye,
+  FileSpreadsheet,
+  FileText,
   Loader2,
   LogOut,
   MapPin,
@@ -42,6 +44,8 @@ import type {
   PhysicalAuditSupervisorItem,
 } from '@/lib/supabase';
 import { useAuth } from '@/contexts/AuthContext';
+import { downloadReportExcel, downloadReportPdf } from '@/lib/reportExport';
+import type { ReportCell, ReportDefinition } from '@/lib/reportExport';
 
 type AuditTab = 'avance' | 'resumen' | 'asignacion' | 'monitoreo' | 'resultados' | 'hallazgos';
 type CounterTab = 'conteo' | 'hallazgo';
@@ -886,7 +890,7 @@ export function PhysicalAuditPage({ counterOnly = false }: { counterOnly?: boole
           {auditTab === 'resumen' && <SummaryView rackSummary={rackSummary} totalLocations={totalLocations} completedLocations={completedLocations} totalItems={totalItems} countedItems={countedItems} expectedUnits={expectedUnits} foundUnits={foundUnits} differenceUnits={differenceUnits} correctItems={correctItems} differenceItems={differenceItems} pendingItems={pendingItems} donutData={donutData} />}
           {auditTab === 'asignacion' && <AssignmentView assignments={assignments} auditLocations={auditLocations} counters={counterProfiles} onCreate={() => setShowCreate(true)} onRemove={removeExistingAssignment} />}
           {auditTab === 'monitoreo' && <LiveView assignments={assignments} auditLocations={auditLocations} items={supervisorItems} />}
-          {auditTab === 'resultados' && <><ResultsView items={filteredSupervisorItems} locations={auditLocations} auditId={activeAuditId} search={partSearch} setSearch={setPartSearch} onSelect={id => { setSelectedPartId(id); setSelectedResultId(id); }} />{selectedResultId !== null && (() => { const result = supervisorItems.find(item => item.id === selectedResultId) ?? null; const resultLocation = result ? auditLocations.find(location => location.id === result.audit_location_id) ?? null : null; return result && resultLocation ? <AuditResultDetailModal item={result} location={resultLocation} audit={activeAudit} profiles={userProfiles} saving={saving} onClose={() => setSelectedResultId(null)} onRequestRecount={requestRecount} /> : null; })()}</>}
+          {auditTab === 'resultados' && <><ResultsView items={filteredSupervisorItems} locations={auditLocations} audit={activeAudit} auditId={activeAuditId} search={partSearch} setSearch={setPartSearch} onSelect={id => { setSelectedPartId(id); setSelectedResultId(id); }} />{selectedResultId !== null && (() => { const result = supervisorItems.find(item => item.id === selectedResultId) ?? null; const resultLocation = result ? auditLocations.find(location => location.id === result.audit_location_id) ?? null : null; return result && resultLocation ? <AuditResultDetailModal item={result} location={resultLocation} audit={activeAudit} profiles={userProfiles} saving={saving} onClose={() => setSelectedResultId(null)} onRequestRecount={requestRecount} /> : null; })()}</>}
           {auditTab === 'hallazgos' && <FindingsView findings={findings} onReview={reviewFinding} />}
         </>
       )}
@@ -1155,9 +1159,10 @@ function LiveView({ assignments, auditLocations, items }: { assignments: Physica
   return <div className="space-y-5"><div className="flex items-center gap-2 rounded-2xl border border-emerald-200 bg-emerald-50 px-5 py-4 text-sm font-bold text-emerald-700"><span className="h-2.5 w-2.5 rounded-full bg-emerald-500 shadow-[0_0_0_4px_#d1fae5]" />Monitoreo en vivo activo: los registros se actualizan cuando un contador guarda una cantidad.</div><div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">{assignments.map(assignment => { const locations = auditLocations.filter(location => location.rack === assignment.rack); const done = locations.filter(location => location.status === 'completada').length; const rackItems = items.filter(item => item.rack === assignment.rack); const differences = rackItems.filter(item => item.status === 'faltante' || item.status === 'sobrante').length; const percentage = locations.length ? Math.round((done / locations.length) * 100) : 0; return <div key={assignment.id} className="rounded-2xl border border-gray-100 bg-white p-5 shadow-sm"><div className="flex items-start justify-between gap-3"><div className="flex items-center gap-3"><span className="grid h-10 w-10 place-items-center rounded-xl bg-indigo-100 text-sm font-black text-indigo-700">{assignment.rack}</span><div><h3 className="font-black text-gray-900">Rack {assignment.rack}</h3><p className="mt-1 text-xs text-gray-500">{assignment.contador_user_id.slice(0, 8)} · {done} de {locations.length} locaciones</p></div></div><StatusBadge status={assignment.status} /></div><div className="mt-5 h-2 overflow-hidden rounded-full bg-gray-100"><div className="h-full rounded-full bg-indigo-600 transition-all" style={{ width: `${percentage}%` }} /></div><div className="mt-2 flex justify-between text-xs"><strong className="text-indigo-700">{percentage}%</strong><span className="text-gray-500">{differences} diferencias</span></div></div>; })}</div><div className="rounded-2xl border border-gray-100 bg-white shadow-sm"><div className="border-b border-gray-100 px-5 py-4"><h3 className="font-black text-gray-900">Últimas capturas</h3><p className="mt-1 text-xs text-gray-500">Ordenadas por la fecha de conteo</p></div><div className="overflow-x-auto"><table className="w-full min-w-[760px] text-left text-xs"><thead className="bg-gray-50 text-[10px] uppercase tracking-wide text-gray-500"><tr><th className="px-5 py-3">Hora</th><th className="px-5 py-3">Rack / Locación</th><th className="px-5 py-3">Número de parte</th><th className="px-5 py-3">Físico</th><th className="px-5 py-3">Resultado</th></tr></thead><tbody>{items.filter(item => item.counted_at).sort((a, b) => Date.parse(b.counted_at ?? '') - Date.parse(a.counted_at ?? '')).slice(0, 12).map(item => <tr key={item.id} className="border-t border-gray-100"><td className="px-5 py-4 text-gray-500">{formatDate(item.counted_at)}</td><td className="px-5 py-4 font-mono font-bold text-indigo-700">{item.rack} · {item.location_code}</td><td className="px-5 py-4 font-mono font-bold">{item.part_number}</td><td className="px-5 py-4 font-bold">{item.found_qty}</td><td className="px-5 py-4"><StatusBadge status={itemDisplayStatus(item)} /></td></tr>)}</tbody></table></div></div></div>;
 }
 
-function ResultsView({ items, locations, auditId, search, setSearch, onSelect }: {
+function ResultsView({ items, locations, audit, auditId, search, setSearch, onSelect }: {
   items: PhysicalAuditSupervisorItem[];
   locations: PhysicalAuditLocation[];
+  audit: PhysicalAudit | null;
   auditId: number | null;
   search: string;
   setSearch: (value: string) => void;
@@ -1165,6 +1170,7 @@ function ResultsView({ items, locations, auditId, search, setSearch, onSelect }:
 }) {
   const [sourceFilter, setSourceFilter] = useState<'all' | AuditLocationSource>('all');
   const [page, setPage] = useState(1);
+  const [exporting, setExporting] = useState<'excel' | 'pdf' | null>(null);
   const sourceByLocationId = useMemo(() => new Map<number, AuditLocationSource>(
     locations.map(location => [location.id, location.source] as const),
   ), [locations]);
@@ -1211,21 +1217,109 @@ function ResultsView({ items, locations, auditId, search, setSearch, onSelect }:
   const firstResult = filteredItems.length === 0 ? 0 : (page - 1) * RESULTS_PAGE_SIZE + 1;
   const lastResult = Math.min(page * RESULTS_PAGE_SIZE, filteredItems.length);
 
+  const sourceLabel = (source?: AuditLocationSource) => source === 'kitto' ? 'Kitteo' : source === 'normal' ? 'Almacén' : 'Sin origen';
+  const sourceFilterLabel = sourceFilter === 'all' ? 'Todas' : sourceFilter === 'kitto' ? 'Kitteo' : 'Almacén';
+
+  const exportReport = async (format: 'excel' | 'pdf') => {
+    if (filteredItems.length === 0) return;
+    setExporting(format);
+    try {
+      const counted = filteredItems.filter(item => item.found_qty !== null).length;
+      const correct = filteredItems.filter(item => item.status === 'correcto').length;
+      const differences = filteredItems.filter(item => item.status === 'faltante' || item.status === 'sobrante').length;
+      const expectedUnits = filteredItems.reduce((sum, item) => sum + (item.expected_qty ?? 0), 0);
+      const foundUnits = filteredItems.reduce((sum, item) => sum + (item.found_qty ?? 0), 0);
+      const differenceUnits = filteredItems.reduce((sum, item) => sum + (item.difference_qty ?? 0), 0);
+
+      const report: ReportDefinition = {
+        fileName: `auditoria_fisica_${audit?.name ?? 'reporte'}`,
+        sheetName: 'Auditoria fisica',
+        title: 'Reporte de auditoría física',
+        subtitle: audit?.name ?? 'Auditoría física',
+        meta: [
+          { label: 'Auditoría', value: audit?.name ?? 'Sin auditoría' },
+          { label: 'Estado', value: audit ? formatStatus(audit.status) : '—' },
+          { label: 'Origen', value: sourceFilterLabel },
+          { label: 'Unidades', value: `Sistema ${expectedUnits.toLocaleString('es-MX')} · Físico ${foundUnits.toLocaleString('es-MX')}` },
+          { label: 'Registros', value: filteredItems.length.toLocaleString('es-MX') },
+        ],
+        summary: [
+          { label: 'Números de parte', value: `${counted.toLocaleString('es-MX')} / ${filteredItems.length.toLocaleString('es-MX')}` },
+          { label: 'Correctos', value: correct.toLocaleString('es-MX') },
+          { label: 'Con diferencia', value: differences.toLocaleString('es-MX') },
+          { label: 'Diferencia acumulada', value: differenceUnits > 0 ? `+${differenceUnits.toLocaleString('es-MX')}` : differenceUnits.toLocaleString('es-MX') },
+        ],
+        notes: [
+          'Diferencia = Físico − Sistema. Los registros sin captura muestran “—” en Físico y Diferencia.',
+          'El conteo es ciego: el contador capturó cantidades sin ver el saldo del sistema.',
+        ],
+        columns: [
+          { header: 'Locación', excelWidth: 20, pdfWidth: 30 },
+          { header: 'Origen', excelWidth: 14, pdfWidth: 22 },
+          { header: 'Número de parte', excelWidth: 26, pdfWidth: 52 },
+          { header: 'Sistema', excelWidth: 12, pdfWidth: 24, align: 'right' as const },
+          { header: 'Físico', excelWidth: 12, pdfWidth: 24, align: 'right' as const },
+          {
+            header: 'Diferencia',
+            excelWidth: 13,
+            pdfWidth: 26,
+            align: 'right' as const,
+            signed: true,
+            textColor: (value: ReportCell) => typeof value !== 'number' ? undefined : value < 0 ? [185, 28, 28] : value > 0 ? [4, 120, 87] : [100, 116, 139],
+          },
+          {
+            header: 'Estado',
+            excelWidth: 22,
+            pdfWidth: 38,
+            textColor: (value: ReportCell) => {
+              const status = String(value ?? '');
+              if (status === 'Correcto') return [4, 120, 87];
+              if (status === 'Faltante') return [185, 28, 28];
+              if (status === 'Sobrante' || status === 'Recontar' || status === 'Pendiente de revisión') return [180, 83, 9];
+              return [100, 116, 139];
+            },
+          },
+        ],
+        rows: filteredItems.map(item => [
+          item.location_code,
+          sourceLabel(sourceByLocationId.get(item.audit_location_id)),
+          item.part_number,
+          item.expected_qty,
+          item.found_qty,
+          item.difference_qty,
+          formatStatus(itemDisplayStatus(item)),
+        ]),
+      };
+
+      if (format === 'excel') await downloadReportExcel(report);
+      else await downloadReportPdf(report);
+    } catch (exportError) {
+      console.error('Error generando el reporte de auditoría:', exportError);
+      window.alert('No se pudo generar el reporte. Intenta de nuevo.');
+    } finally {
+      setExporting(null);
+    }
+  };
+
   return (
+    <div className="space-y-4">
     <div className="overflow-hidden rounded-2xl border border-gray-100 bg-white shadow-sm">
       <div className="flex flex-col justify-between gap-3 border-b border-gray-100 px-5 py-4 md:flex-row md:items-center">
         <div>
           <h3 className="font-black text-gray-900">Resultados de la auditoría</h3>
           <p className="mt-1 text-xs text-gray-500">Comparación entre la cantidad del sistema y el conteo físico.</p>
         </div>
-        <div className="relative">
-          <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" />
-          <input
-            value={search}
-            onChange={event => { setSearch(event.target.value); setPage(1); }}
-            placeholder="Buscar locación o part number..."
-            className="w-full rounded-xl border border-gray-200 bg-gray-50 py-2 pl-9 pr-3 text-xs md:w-72"
-          />
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+          <div className="relative">
+            <Search className="absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-gray-400" />
+            <input
+              value={search}
+              onChange={event => { setSearch(event.target.value); setPage(1); }}
+              placeholder="Buscar locación o part number..."
+              className="w-full rounded-xl border border-gray-200 bg-gray-50 py-2 pl-9 pr-3 text-xs sm:w-64"
+            />
+          </div>
+          <AuditExportButtons exporting={exporting} disabled={filteredItems.length === 0} onExport={exportReport} compact />
         </div>
       </div>
 
@@ -1299,7 +1393,46 @@ function ResultsView({ items, locations, auditId, search, setSearch, onSelect }:
         </div>
       </div>
     </div>
+
+      <section className="flex flex-col justify-between gap-4 rounded-2xl border border-emerald-100 bg-gradient-to-r from-emerald-50 via-white to-indigo-50 p-5 shadow-sm lg:flex-row lg:items-center">
+        <div className="min-w-0">
+          <p className="text-[10px] font-black uppercase tracking-[0.16em] text-emerald-700">Cierre de auditoría</p>
+          <h3 className="mt-1 text-lg font-black text-gray-900">Descarga el reporte final</h3>
+          <p className="mt-1 max-w-2xl text-xs leading-5 text-gray-600">Exporta los <strong className="text-gray-800">{filteredItems.length.toLocaleString('es-MX')}</strong> registros visibles (origen {sourceFilterLabel.toLowerCase()}) con las columnas Locación, Origen, Número de parte, Sistema, Físico, Diferencia y Estado. Listo para compartir con el equipo.</p>
+        </div>
+        <AuditExportButtons exporting={exporting} disabled={filteredItems.length === 0} onExport={exportReport} />
+      </section>
+    </div>
   );
+}
+
+function AuditExportButtons({ exporting, disabled, onExport, compact = false }: {
+  exporting: 'excel' | 'pdf' | null;
+  disabled: boolean;
+  onExport: (format: 'excel' | 'pdf') => Promise<void>;
+  compact?: boolean;
+}) {
+  const padding = compact ? 'px-3 py-2 text-xs' : 'px-4 py-2.5 text-sm';
+  return <div className="flex flex-wrap gap-2">
+    <button
+      type="button"
+      onClick={() => void onExport('excel')}
+      disabled={disabled || exporting !== null}
+      className={`inline-flex items-center justify-center gap-2 rounded-xl border border-emerald-200 bg-emerald-50 font-bold text-emerald-700 shadow-sm transition hover:bg-emerald-100 disabled:cursor-not-allowed disabled:opacity-40 ${padding}`}
+    >
+      {exporting === 'excel' ? <Loader2 className="h-4 w-4 animate-spin" /> : <FileSpreadsheet className="h-4 w-4" />}
+      {exporting === 'excel' ? 'Generando…' : 'Excel'}
+    </button>
+    <button
+      type="button"
+      onClick={() => void onExport('pdf')}
+      disabled={disabled || exporting !== null}
+      className={`inline-flex items-center justify-center gap-2 rounded-xl border border-red-200 bg-red-50 font-bold text-red-700 shadow-sm transition hover:bg-red-100 disabled:cursor-not-allowed disabled:opacity-40 ${padding}`}
+    >
+      {exporting === 'pdf' ? <Loader2 className="h-4 w-4 animate-spin" /> : <FileText className="h-4 w-4" />}
+      {exporting === 'pdf' ? 'Generando…' : 'PDF'}
+    </button>
+  </div>;
 }
 
 function AuditResultDetailModal({ item, location, audit, profiles, saving, onClose, onRequestRecount }: { item: PhysicalAuditSupervisorItem; location: PhysicalAuditLocation; audit: PhysicalAudit | null; profiles: CounterProfile[]; saving: boolean; onClose: () => void; onRequestRecount: (item: PhysicalAuditSupervisorItem) => Promise<void> }) {
