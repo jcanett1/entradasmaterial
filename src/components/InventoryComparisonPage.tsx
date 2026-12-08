@@ -1377,6 +1377,7 @@ function FinalReviewView({ rows, hasSnapshot, reportContext }: { rows: FinalRevi
 
   const exportReport = async (format: 'excel' | 'pdf') => {
     if (filteredRows.length === 0) return;
+    if (format === 'pdf' && filteredRows.length > 1500 && !window.confirm(`El PDF incluirá ${filteredRows.length.toLocaleString('es-MX')} artículos y puede tardar varios minutos. Para volúmenes grandes conviene el Excel. ¿Deseas continuar?`)) return;
     setExporting(format);
     try {
       const filterLabel = reviewFilters.find(item => item.key === filter)?.label ?? 'Todos';

@@ -1222,6 +1222,7 @@ function ResultsView({ items, locations, audit, auditId, search, setSearch, onSe
 
   const exportReport = async (format: 'excel' | 'pdf') => {
     if (filteredItems.length === 0) return;
+    if (format === 'pdf' && filteredItems.length > 1500 && !window.confirm(`El PDF incluirá ${filteredItems.length.toLocaleString('es-MX')} registros y puede tardar varios minutos. Para volúmenes grandes conviene el Excel. ¿Deseas continuar?`)) return;
     setExporting(format);
     try {
       const counted = filteredItems.filter(item => item.found_qty !== null).length;
