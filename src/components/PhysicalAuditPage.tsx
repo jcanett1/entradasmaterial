@@ -274,6 +274,17 @@ async function insertInChunks(table: string, rows: unknown[]) {
   }
 }
 
+function mergeAssignment(setForm: React.Dispatch<React.SetStateAction<CreateAuditForm>>, assignment: AuditAssignmentDraft) {
+  setForm(current => {
+    const existingIndex = current.assignments.findIndex(existing => existing.source === assignment.source && existing.rack === assignment.rack && existing.contador_user_id === assignment.contador_user_id);
+    if (existingIndex === -1) return { ...current, assignments: [...current.assignments, assignment] };
+    return {
+      ...current,
+      assignments: current.assignments.map((existing, index) => index === existingIndex ? { ...existing, locationIds: [...new Set([...existing.locationIds, ...assignment.locationIds])] } : existing),
+    };
+  });
+}
+
 export function PhysicalAuditPage({ counterOnly = false }: { counterOnly?: boolean }) {
   const { userProfile, isManager, isCounter, signOut } = useAuth();
   const isCounterView = counterOnly || isCounter;
@@ -306,6 +317,8 @@ export function PhysicalAuditPage({ counterOnly = false }: { counterOnly?: boole
   const [findingCatalogError, setFindingCatalogError] = useState<string | null>(null);
   const findingCatalogLoadStarted = useRef(false);
   const [createForm, setCreateForm] = useState<CreateAuditForm>({ name: '', description: '', assignments: [] });
+  const [showAppend, setShowAppend] = useState(false);
+  const [appendForm, setAppendForm] = useState<CreateAuditForm>({ name: '', description: '', assignments: [] });
   const [saving, setSaving] = useState(false);
   const [countInputs, setCountInputs] = useState<Record<number, string>>({});
   const [counterPage, setCounterPage] = useState(1);
@@ -545,8 +558,8 @@ export function PhysicalAuditPage({ counterOnly = false }: { counterOnly?: boole
   }, [counterItems, findingCatalogLoaded]);
 
   useEffect(() => {
-    if (showCreate && isManager) void loadReferenceData();
-  }, [showCreate, isManager, loadReferenceData]);
+    if ((showCreate || showAppend) && isManager) void loadReferenceData();
+  }, [showCreate, showAppend, isManager, loadReferenceData]);
 
   const rackSummary = useMemo<AuditSummary[]>(() => {
     const byRack = new Map<string, AuditSummary>();
@@ -690,18 +703,24 @@ export function PhysicalAuditPage({ counterOnly = false }: { counterOnly?: boole
   };
 
   const addAssignment = (assignment: AuditAssignmentDraft) => {
-    setCreateForm(current => {
-      const existingIndex = current.assignments.findIndex(existing => existing.source === assignment.source && existing.rack === assignment.rack && existing.contador_user_id === assignment.contador_user_id);
-      if (existingIndex === -1) return { ...current, assignments: [...current.assignments, assignment] };
-      return {
-        ...current,
-        assignments: current.assignments.map((existing, index) => index === existingIndex ? { ...existing, locationIds: [...new Set([...existing.locationIds, ...assignment.locationIds])] } : existing),
-      };
-    });
+    mergeAssignment(setCreateForm, assignment);
   };
 
   const removeAssignment = (index: number) => {
     setCreateForm(current => ({ ...current, assignments: current.assignments.filter((_, assignmentIndex) => assignmentIndex !== index) }));
+  };
+
+  const addAppendAssignment = (assignment: AuditAssignmentDraft) => {
+    mergeAssignment(setAppendForm, assignment);
+  };
+
+  const removeAppendAssignment = (index: number) => {
+    setAppendForm(current => ({ ...current, assignments: current.assignments.filter((_, assignmentIndex) => assignmentIndex !== index) }));
+  };
+
+  const openAppend = () => {
+    setAppendForm({ name: '', description: '', assignments: [] });
+    setShowAppend(true);
   };
 
   const removeExistingAssignment = async (assignment: PhysicalAuditRackAssignment) => {
@@ -782,6 +801,95 @@ export function PhysicalAuditPage({ counterOnly = false }: { counterOnly?: boole
       console.error('Error creando auditoría:', createError);
       if (createdAuditId) await supabase.from('physical_audits').delete().eq('id', createdAuditId);
       window.alert(createError instanceof Error ? createError.message : 'No se pudo crear la auditoría.');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const appendBlocksToAudit = async () => {
+    if (!activeAuditId || !activeAudit) return;
+    if (!['programada', 'en_progreso'].includes(activeAudit.status)) {
+      window.alert('Solo puedes agregar locaciones a una auditoría programada o en progreso.');
+      return;
+    }
+    if (appendForm.assignments.length === 0 || appendForm.assignments.some(assignment => !assignment.contador_user_id || assignment.locationIds.length === 0)) {
+      window.alert('Agrega al menos un bloque de locaciones y asigna un contador a cada bloque.');
+      return;
+    }
+
+    setSaving(true);
+    let createdAssignmentIds: number[] = [];
+    try {
+      const alreadyInAudit = new Set(auditLocations.map(location => `${location.source}:${location.location_id}`));
+      const selectedLocations = referenceLocations.filter(location =>
+        appendForm.assignments.some(assignment => assignment.source === location.source && assignment.locationIds.includes(location.id))
+        && !alreadyInAudit.has(`${location.source}:${location.id}`),
+      );
+      if (selectedLocations.length === 0) throw new Error('Las locaciones seleccionadas ya forman parte de esta auditoría. Actualiza la pantalla e intenta de nuevo.');
+
+      const assignmentForLocation = (location: ReferenceLocation) =>
+        appendForm.assignments.find(assignment => assignment.source === location.source && assignment.locationIds.includes(location.id));
+
+      const { data: insertedAssignments, error: assignmentsError } = await supabase
+        .from('physical_audit_rack_assignments')
+        .insert(appendForm.assignments.map(assignment => ({
+          audit_id: activeAuditId,
+          source: assignment.source,
+          rack: assignment.rack,
+          contador_user_id: assignment.contador_user_id,
+          assigned_by: userProfile?.user_id ?? null,
+          status: 'asignado',
+        })))
+        .select('id, source, rack, contador_user_id');
+      if (assignmentsError || !insertedAssignments) throw assignmentsError ?? new Error('No se pudieron crear los bloques.');
+      createdAssignmentIds = insertedAssignments.map(row => Number(row.id));
+      const assignmentIdByKey = new Map(insertedAssignments.map(row => [`${row.source}:${row.rack}:${row.contador_user_id}`, Number(row.id)]));
+
+      const locationRows = selectedLocations.map(location => {
+        const assignment = assignmentForLocation(location);
+        return {
+          audit_id: activeAuditId,
+          assignment_id: assignment ? assignmentIdByKey.get(`${assignment.source}:${assignment.rack}:${assignment.contador_user_id}`) : undefined,
+          location_id: location.id,
+          location_code: location.location_code,
+          rack: location.rack,
+          source: location.source,
+          contador_user_id: assignment?.contador_user_id,
+          status: 'pendiente',
+        };
+      }).filter(row => row.assignment_id !== undefined && row.contador_user_id);
+
+      const locationIdByKey = new Map<string, number>();
+      for (let index = 0; index < locationRows.length; index += CHUNK_SIZE) {
+        const { data: insertedLocations, error: locationsError } = await supabase
+          .from('physical_audit_locations')
+          .insert(locationRows.slice(index, index + CHUNK_SIZE))
+          .select('id, source, location_code');
+        if (locationsError || !insertedLocations) throw locationsError ?? new Error('No se pudieron agregar las locaciones.');
+        insertedLocations.forEach(row => locationIdByKey.set(`${row.source}:${row.location_code}`, Number(row.id)));
+      }
+
+      const finalItems = buildAuditItemSnapshot(referenceItems, selectedLocations, locationIdByKey, entryDescriptions);
+      if (finalItems.length > 0) await insertInChunks('physical_audit_items', finalItems);
+
+      if (activeAudit.status === 'programada') {
+        const { error: startError } = await supabase
+          .from('physical_audits')
+          .update({ status: 'en_progreso', started_at: new Date().toISOString() })
+          .eq('id', activeAuditId);
+        if (startError) throw startError;
+      }
+
+      const addedLocations = selectedLocations.length;
+      const addedBlocks = appendForm.assignments.length;
+      setShowAppend(false);
+      setAppendForm({ name: '', description: '', assignments: [] });
+      await loadAuditData(activeAuditId);
+      window.alert(`Se agregaron ${addedLocations} locaciones a la auditoría en ${addedBlocks} bloque(s). Los contadores ya pueden verlas.`);
+    } catch (appendError) {
+      console.error('Error agregando locaciones a la auditoría:', appendError);
+      if (createdAssignmentIds.length > 0) await supabase.from('physical_audit_rack_assignments').delete().in('id', createdAssignmentIds);
+      window.alert(appendError instanceof Error ? appendError.message : 'No se pudieron agregar las locaciones.');
     } finally {
       setSaving(false);
     }
@@ -888,7 +996,7 @@ export function PhysicalAuditPage({ counterOnly = false }: { counterOnly?: boole
 
           {auditTab === 'avance' && <AdvanceView rackSummary={rackSummary} auditLocations={auditLocations} items={supervisorItems} filteredItems={filteredSupervisorItems} selectedPart={selectedPart} selectedPartId={selectedPartId} setSelectedPartId={setSelectedPartId} partSearch={partSearch} setPartSearch={setPartSearch} />}
           {auditTab === 'resumen' && <SummaryView rackSummary={rackSummary} totalLocations={totalLocations} completedLocations={completedLocations} totalItems={totalItems} countedItems={countedItems} expectedUnits={expectedUnits} foundUnits={foundUnits} differenceUnits={differenceUnits} correctItems={correctItems} differenceItems={differenceItems} pendingItems={pendingItems} donutData={donutData} />}
-          {auditTab === 'asignacion' && <AssignmentView assignments={assignments} auditLocations={auditLocations} counters={counterProfiles} onCreate={() => setShowCreate(true)} onRemove={removeExistingAssignment} />}
+          {auditTab === 'asignacion' && <AssignmentView assignments={assignments} auditLocations={auditLocations} counters={counterProfiles} canAppend={activeAudit ? ['programada', 'en_progreso'].includes(activeAudit.status) : false} onCreate={() => setShowCreate(true)} onAppend={openAppend} onRemove={removeExistingAssignment} />}
           {auditTab === 'monitoreo' && <LiveView assignments={assignments} auditLocations={auditLocations} items={supervisorItems} />}
           {auditTab === 'resultados' && <><ResultsView items={filteredSupervisorItems} locations={auditLocations} audit={activeAudit} auditId={activeAuditId} search={partSearch} setSearch={setPartSearch} onSelect={id => { setSelectedPartId(id); setSelectedResultId(id); }} />{selectedResultId !== null && (() => { const result = supervisorItems.find(item => item.id === selectedResultId) ?? null; const resultLocation = result ? auditLocations.find(location => location.id === result.audit_location_id) ?? null : null; return result && resultLocation ? <AuditResultDetailModal item={result} location={resultLocation} audit={activeAudit} profiles={userProfiles} saving={saving} onClose={() => setSelectedResultId(null)} onRequestRecount={requestRecount} /> : null; })()}</>}
           {auditTab === 'hallazgos' && <FindingsView findings={findings} onReview={reviewFinding} />}
@@ -896,6 +1004,7 @@ export function PhysicalAuditPage({ counterOnly = false }: { counterOnly?: boole
       )}
 
       {showCreate && <CreateAuditModal form={createForm} setForm={setCreateForm} counters={counterProfiles} locations={referenceLocations} loading={createLoading} saving={saving} onClose={() => setShowCreate(false)} onAddAssignment={addAssignment} onRemoveAssignment={removeAssignment} onCreate={createAudit} />}
+{showAppend && activeAudit && <CreateAuditModal mode="append" auditName={activeAudit.name} existingLocationKeys={new Set(auditLocations.map(location => `${location.source}:${location.location_id}`))} form={appendForm} setForm={setAppendForm} counters={counterProfiles} locations={referenceLocations} loading={createLoading} saving={saving} onClose={() => setShowAppend(false)} onAddAssignment={addAppendAssignment} onRemoveAssignment={removeAppendAssignment} onCreate={appendBlocksToAudit} />}
     </div>
   );
 }
@@ -1150,9 +1259,9 @@ function SummaryView({ rackSummary, totalLocations, completedLocations, totalIte
   return <div className="space-y-5"><div className="grid grid-cols-1 gap-4 md:grid-cols-3"><SimpleSummary label="Locaciones" value={`${completedLocations} / ${totalLocations}`} note="Revisadas / totales" /><SimpleSummary label="Números de parte" value={`${countedItems} / ${totalItems}`} note="Con cantidad física" /><SimpleSummary label="Unidades" value={`${foundUnits.toLocaleString()} / ${expectedUnits.toLocaleString()}`} note={`Diferencia ${differenceUnits > 0 ? '+' : ''}${differenceUnits}`} /></div><div className="grid grid-cols-1 gap-5 xl:grid-cols-2"><div className="rounded-2xl border border-gray-100 bg-white p-5 shadow-sm"><h3 className="font-black text-gray-900">Resumen por rack</h3><div className="mt-4 overflow-x-auto"><table className="w-full min-w-[570px] text-left text-xs"><thead className="bg-gray-50 text-[10px] uppercase tracking-wide text-gray-500"><tr><th className="px-4 py-3">Rack</th><th className="px-4 py-3">Locaciones</th><th className="px-4 py-3">Revisadas</th><th className="px-4 py-3">Part numbers</th><th className="px-4 py-3">Diferencias</th><th className="px-4 py-3">Avance</th></tr></thead><tbody>{rackSummary.map(row => <tr key={row.rack} className="border-t border-gray-100"><td className="px-4 py-3 font-mono font-bold text-indigo-700">{row.rack}</td><td className="px-4 py-3">{row.total}</td><td className="px-4 py-3 font-bold">{row.completed}</td><td className="px-4 py-3">{row.items}</td><td className="px-4 py-3"><span className="rounded-full bg-amber-100 px-2 py-1 font-bold text-amber-700">{row.differences}</span></td><td className="px-4 py-3 font-black text-indigo-700">{row.progress}%</td></tr>)}</tbody></table></div></div><div className="rounded-2xl border border-gray-100 bg-white p-5 shadow-sm"><h3 className="font-black text-gray-900">Estado del conteo</h3><div className="mt-2 h-64"><ResponsiveContainer width="100%" height="100%"><PieChart><Pie data={donutData} dataKey="value" nameKey="name" innerRadius={58} outerRadius={88} paddingAngle={3}>{donutData.map((_, index) => <Cell key={index} fill={CHART_COLORS[index]} />)}</Pie><Tooltip /><Legend /></PieChart></ResponsiveContainer></div><div className="grid grid-cols-3 gap-2 text-center text-xs"><div><strong className="block text-lg text-emerald-700">{correctItems}</strong><span className="text-gray-500">Correctos</span></div><div><strong className="block text-lg text-amber-700">{differenceItems}</strong><span className="text-gray-500">Diferencias</span></div><div><strong className="block text-lg text-gray-500">{pendingItems}</strong><span className="text-gray-500">Pendientes</span></div></div></div></div></div>;
 }
 
-function AssignmentView({ assignments, auditLocations, counters, onCreate, onRemove }: { assignments: PhysicalAuditRackAssignment[]; auditLocations: PhysicalAuditLocation[]; counters: CounterProfile[]; onCreate: () => void; onRemove: (assignment: PhysicalAuditRackAssignment) => Promise<void> }) {
+function AssignmentView({ assignments, auditLocations, counters, canAppend, onCreate, onAppend, onRemove }: { assignments: PhysicalAuditRackAssignment[]; auditLocations: PhysicalAuditLocation[]; counters: CounterProfile[]; canAppend: boolean; onCreate: () => void; onAppend: () => void; onRemove: (assignment: PhysicalAuditRackAssignment) => Promise<void> }) {
   const nameFor = (userId: string) => counters.find(counter => counter.user_id === userId)?.nombre_completo || counters.find(counter => counter.user_id === userId)?.email || userId.slice(0, 8);
-  return <div className="space-y-5"><div className="flex flex-col justify-between gap-3 rounded-2xl border border-indigo-100 bg-indigo-50 p-5 md:flex-row md:items-center"><div><h3 className="font-black text-indigo-900">Asignación de contadores</h3><p className="mt-1 text-sm text-indigo-700">Un rack puede estar dividido en varios bloques de locaciones y contadores.</p></div><button type="button" onClick={onCreate} className="inline-flex items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-bold text-white"><Plus className="h-4 w-4" />Nueva auditoría / asignación</button></div><div className="overflow-hidden rounded-2xl border border-gray-100 bg-white shadow-sm"><div className="overflow-x-auto"><table className="w-full min-w-[980px] text-left text-xs"><thead className="bg-gray-50 text-[10px] uppercase tracking-wide text-gray-500"><tr><th className="px-5 py-3">Origen</th><th className="px-5 py-3">Rack / bloque</th><th className="px-5 py-3">Contador</th><th className="px-5 py-3">Locaciones</th><th className="px-5 py-3">Estado</th><th className="px-5 py-3">Asignado</th><th className="px-5 py-3">Acción</th></tr></thead><tbody>{assignments.map(assignment => { const assignedLocations = auditLocations.filter(location => location.assignment_id === assignment.id || (location.assignment_id === null && location.source === assignment.source && location.rack === assignment.rack)); const done = assignedLocations.filter(location => location.status === 'completada').length; return <tr key={assignment.id} className="border-t border-gray-100"><td className="px-5 py-4"><span className={`rounded-full px-2 py-1 text-[10px] font-black uppercase ${assignment.source === 'kitto' ? 'bg-violet-100 text-violet-700' : 'bg-indigo-100 text-indigo-700'}`}>{assignment.source === 'kitto' ? 'Kitteo' : 'Normal'}</span></td><td className="px-5 py-4 font-mono font-bold text-indigo-700">Rack {assignment.rack}</td><td className="px-5 py-4"><div className="flex items-center gap-2"><span className="grid h-8 w-8 place-items-center rounded-lg bg-indigo-100 text-xs font-black text-indigo-700">{nameFor(assignment.contador_user_id).slice(0, 2).toUpperCase()}</span><span className="font-bold text-gray-800">{nameFor(assignment.contador_user_id)}</span></div></td><td className="px-5 py-4 font-bold">{done} / {assignedLocations.length}</td><td className="px-5 py-4"><StatusBadge status={assignment.status} /></td><td className="px-5 py-4 text-gray-500">{formatDate(assignment.assigned_at)}</td><td className="px-5 py-4"><button type="button" onClick={() => void onRemove(assignment)} className="rounded-lg bg-red-50 px-3 py-2 text-xs font-bold text-red-700 transition hover:bg-red-100">Desasignar</button></td></tr>; })}</tbody></table></div>{assignments.length === 0 && <div className="p-10 text-center text-sm text-gray-500">No hay bloques asignados en esta auditoría.</div>}</div></div>;
+  return <div className="space-y-5"><div className="flex flex-col justify-between gap-3 rounded-2xl border border-indigo-100 bg-indigo-50 p-5 md:flex-row md:items-center"><div><h3 className="font-black text-indigo-900">Asignación de contadores</h3><p className="mt-1 text-sm text-indigo-700">Un rack puede estar dividido en varios bloques de locaciones y contadores.</p></div><div className="flex flex-wrap gap-2"><button type="button" onClick={onAppend} disabled={!canAppend} title={canAppend ? 'Agregar locaciones a la auditoría seleccionada' : 'Solo disponible para auditorías programadas o en progreso'} className="inline-flex items-center justify-center gap-2 rounded-xl border border-indigo-200 bg-white px-4 py-2.5 text-sm font-bold text-indigo-700 transition hover:bg-indigo-50 disabled:cursor-not-allowed disabled:opacity-40"><Plus className="h-4 w-4" />Agregar racks a esta auditoría</button><button type="button" onClick={onCreate} className="inline-flex items-center justify-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-bold text-white"><Plus className="h-4 w-4" />Nueva auditoría / asignación</button></div></div><div className="overflow-hidden rounded-2xl border border-gray-100 bg-white shadow-sm"><div className="overflow-x-auto"><table className="w-full min-w-[980px] text-left text-xs"><thead className="bg-gray-50 text-[10px] uppercase tracking-wide text-gray-500"><tr><th className="px-5 py-3">Origen</th><th className="px-5 py-3">Rack / bloque</th><th className="px-5 py-3">Contador</th><th className="px-5 py-3">Locaciones</th><th className="px-5 py-3">Estado</th><th className="px-5 py-3">Asignado</th><th className="px-5 py-3">Acción</th></tr></thead><tbody>{assignments.map(assignment => { const assignedLocations = auditLocations.filter(location => location.assignment_id === assignment.id || (location.assignment_id === null && location.source === assignment.source && location.rack === assignment.rack)); const done = assignedLocations.filter(location => location.status === 'completada').length; return <tr key={assignment.id} className="border-t border-gray-100"><td className="px-5 py-4"><span className={`rounded-full px-2 py-1 text-[10px] font-black uppercase ${assignment.source === 'kitto' ? 'bg-violet-100 text-violet-700' : 'bg-indigo-100 text-indigo-700'}`}>{assignment.source === 'kitto' ? 'Kitteo' : 'Normal'}</span></td><td className="px-5 py-4 font-mono font-bold text-indigo-700">Rack {assignment.rack}</td><td className="px-5 py-4"><div className="flex items-center gap-2"><span className="grid h-8 w-8 place-items-center rounded-lg bg-indigo-100 text-xs font-black text-indigo-700">{nameFor(assignment.contador_user_id).slice(0, 2).toUpperCase()}</span><span className="font-bold text-gray-800">{nameFor(assignment.contador_user_id)}</span></div></td><td className="px-5 py-4 font-bold">{done} / {assignedLocations.length}</td><td className="px-5 py-4"><StatusBadge status={assignment.status} /></td><td className="px-5 py-4 text-gray-500">{formatDate(assignment.assigned_at)}</td><td className="px-5 py-4"><button type="button" onClick={() => void onRemove(assignment)} className="rounded-lg bg-red-50 px-3 py-2 text-xs font-bold text-red-700 transition hover:bg-red-100">Desasignar</button></td></tr>; })}</tbody></table></div>{assignments.length === 0 && <div className="p-10 text-center text-sm text-gray-500">No hay bloques asignados en esta auditoría.</div>}</div></div>;
 }
 
 function LiveView({ assignments, auditLocations, items }: { assignments: PhysicalAuditRackAssignment[]; auditLocations: PhysicalAuditLocation[]; items: PhysicalAuditSupervisorItem[] }) {
@@ -1480,13 +1589,17 @@ function FindingsView({ findings, onReview }: { findings: PhysicalAuditFinding[]
   );
 }
 
-function CreateAuditModal({ form, setForm, counters, locations, loading, saving, onClose, onAddAssignment, onRemoveAssignment, onCreate }: { form: CreateAuditForm; setForm: React.Dispatch<React.SetStateAction<CreateAuditForm>>; counters: CounterProfile[]; locations: ReferenceLocation[]; loading: boolean; saving: boolean; onClose: () => void; onAddAssignment: (assignment: AuditAssignmentDraft) => void; onRemoveAssignment: (index: number) => void; onCreate: () => Promise<void> }) {
+function CreateAuditModal({ form, setForm, counters, locations, loading, saving, onClose, onAddAssignment, onRemoveAssignment, onCreate, mode = 'create', auditName, existingLocationKeys }: { form: CreateAuditForm; setForm: React.Dispatch<React.SetStateAction<CreateAuditForm>>; counters: CounterProfile[]; locations: ReferenceLocation[]; loading: boolean; saving: boolean; onClose: () => void; onAddAssignment: (assignment: AuditAssignmentDraft) => void; onRemoveAssignment: (index: number) => void; onCreate: () => Promise<void>; mode?: 'create' | 'append'; auditName?: string; existingLocationKeys?: Set<string> }) {
+  const isAppend = mode === 'append';
   const [source, setSource] = useState<AuditLocationSource>('normal');
   const [selectedRack, setSelectedRack] = useState('');
   const [selectedCounter, setSelectedCounter] = useState('');
   const [selectedLocationIds, setSelectedLocationIds] = useState<number[]>([]);
   const sourceLocations = locations.filter(location => location.source === source);
-  const assignedLocationKeys = new Set(form.assignments.flatMap(assignment => assignment.locationIds.map(locationId => `${assignment.source}:${locationId}`)));
+  const assignedLocationKeys = new Set([
+    ...form.assignments.flatMap(assignment => assignment.locationIds.map(locationId => `${assignment.source}:${locationId}`)),
+    ...(existingLocationKeys ?? []),
+  ]);
   const availableLocations = sourceLocations.filter(location => !assignedLocationKeys.has(`${source}:${location.id}`));
   const rackOptions = [...new Set(availableLocations.map(location => location.rack))].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
   const rackLocations = availableLocations.filter(location => location.rack === selectedRack);
@@ -1512,7 +1625,7 @@ function CreateAuditModal({ form, setForm, counters, locations, loading, saving,
     setSelectedLocationIds([]);
   };
 
-  return <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 p-4 backdrop-blur-sm"><div className="max-h-[92vh] w-full max-w-4xl overflow-y-auto rounded-2xl bg-white shadow-2xl"><div className="flex items-center justify-between border-b border-gray-100 px-6 py-5"><div><p className="text-xs font-black uppercase tracking-[0.14em] text-indigo-600">Nueva auditoría</p><h3 className="mt-1 text-xl font-black text-gray-900">Crear fotografía de conteo</h3></div><button type="button" onClick={onClose} className="rounded-xl p-2 text-gray-400 hover:bg-gray-100 hover:text-gray-700"><X className="h-5 w-5" /></button></div><div className="space-y-5 p-6"><div className="grid grid-cols-1 gap-4 md:grid-cols-2"><Field label="Nombre de auditoría"><input value={form.name} onChange={event => setCreateAuditFormField(setForm, 'name', event.target.value)} className="field-input" placeholder="Ej. Conteo mensual octubre 2026" /></Field><Field label="Descripción"><textarea value={form.description} onChange={event => setCreateAuditFormField(setForm, 'description', event.target.value)} className="field-input min-h-20 py-3" placeholder="Periodo, turno o notas generales..." /></Field></div><div className="rounded-2xl border border-indigo-100 bg-indigo-50/60 p-4"><div className="flex flex-col justify-between gap-3 md:flex-row md:items-center"><div><h4 className="font-black text-indigo-900">Asigna varios racks y locaciones</h4><p className="mt-1 text-xs text-indigo-700">Selecciona un contador una sola vez y agrega locaciones de distintos racks; también puedes combinar locaciones normales y de Kitteo.</p></div><span className="rounded-full bg-white px-3 py-1 text-xs font-bold text-indigo-700">{form.assignments.length} bloques</span></div><div className="mt-4 flex gap-2 rounded-xl bg-white p-1"><button type="button" onClick={() => changeSource('normal')} className={`flex-1 rounded-lg px-3 py-2 text-sm font-bold transition ${source === 'normal' ? 'bg-indigo-600 text-white' : 'text-gray-500 hover:bg-gray-50'}`}>Locaciones normales</button><button type="button" onClick={() => changeSource('kitto')} className={`flex-1 rounded-lg px-3 py-2 text-sm font-bold transition ${source === 'kitto' ? 'bg-violet-600 text-white' : 'text-gray-500 hover:bg-gray-50'}`}>Kitteo</button></div>{loading ? <div className="mt-4 flex items-center gap-2 rounded-xl bg-white p-4 text-sm text-gray-500"><Loader2 className="h-4 w-4 animate-spin" />Cargando locaciones normales y Kitteo...</div> : <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-[.7fr_1fr]"><div><Field label={`Rack de ${source === 'kitto' ? 'Kitteo' : 'locaciones normales'}`}><select value={selectedRack} onChange={event => { setSelectedRack(event.target.value); setSelectedLocationIds([]); }} className="field-input"><option value="">Seleccionar rack</option>{rackOptions.map(rack => <option key={rack} value={rack}>Rack {rack}</option>)}</select></Field><div className="mt-4"><Field label="Contador responsable"><select value={selectedCounter} onChange={event => setSelectedCounter(event.target.value)} className="field-input"><option value="">Seleccionar contador</option>{counters.map(counter => <option key={counter.user_id} value={counter.user_id}>{counter.nombre_completo || counter.email || counter.user_id}</option>)}</select></Field></div></div><div><div className="mb-2 flex items-center justify-between"><label className="field-label">Locaciones a asignar</label>{selectedRack && <div className="flex gap-2"><button type="button" onClick={() => setSelectedLocationIds(rackLocations.map(location => location.id))} className="text-xs font-bold text-indigo-700 hover:underline">Seleccionar todas</button><button type="button" onClick={() => setSelectedLocationIds([])} className="text-xs font-bold text-gray-500 hover:underline">Limpiar</button></div>}</div><div className="max-h-56 overflow-y-auto rounded-xl border border-gray-200 bg-white p-2">{!selectedRack ? <p className="p-4 text-sm text-gray-500">Selecciona un rack para ver sus locaciones.</p> : rackLocations.length === 0 ? <p className="p-4 text-sm text-amber-700">Todas las locaciones de este rack ya están asignadas en esta auditoría.</p> : <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">{rackLocations.map(location => <label key={location.id} className={`flex cursor-pointer items-center gap-2 rounded-lg border px-3 py-2 text-xs transition ${selectedLocationIds.includes(location.id) ? 'border-indigo-200 bg-indigo-50 font-bold text-indigo-700' : 'border-gray-100 hover:bg-gray-50'}`}><input type="checkbox" checked={selectedLocationIds.includes(location.id)} onChange={() => toggleLocation(location.id)} className="h-4 w-4 rounded border-gray-300 text-indigo-600" />{location.location_code}</label>)}</div>}</div><p className="mt-2 text-xs text-gray-500">{selectedLocationIds.length} locaciones seleccionadas{selectedCounterName ? ` · ${selectedCounterName}` : ''}</p><p className="mt-1 text-xs text-indigo-700">Después de agregar, el contador queda seleccionado para continuar con otro rack o Kitteo.</p></div></div>}<div className="mt-4 flex justify-end"><button type="button" disabled={loading || !selectedRack || !selectedCounter || selectedLocationIds.length === 0} onClick={addBlock} className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-bold text-white disabled:cursor-not-allowed disabled:opacity-40"><Plus className="h-4 w-4" />Agregar locaciones al contador</button></div></div><div className="rounded-2xl border border-gray-100 bg-white"><div className="border-b border-gray-100 px-5 py-4"><h4 className="font-black text-gray-900">Bloques asignados</h4><p className="mt-1 text-xs text-gray-500">Una vez agregada una locación, deja de aparecer disponible para otro contador.</p></div>{form.assignments.length === 0 ? <p className="p-5 text-sm text-gray-500">Todavía no hay bloques. Puedes asignar locaciones de varios racks y de Kitteo al mismo contador.</p> : <div className="divide-y divide-gray-100">{form.assignments.map((assignment, index) => <div key={`${assignment.source}-${assignment.rack}-${index}`} className="flex flex-col justify-between gap-3 px-5 py-4 sm:flex-row sm:items-center"><div><div className="flex flex-wrap items-center gap-2"><span className={`rounded-full px-2 py-1 text-[10px] font-black uppercase ${assignment.source === 'kitto' ? 'bg-violet-100 text-violet-700' : 'bg-indigo-100 text-indigo-700'}`}>{assignment.source === 'kitto' ? 'Kitteo' : 'Normal'}</span><span className="font-mono font-bold text-gray-800">Rack {assignment.rack}</span><span className="text-xs text-gray-500">· {assignment.locationIds.length} locaciones</span></div><p className="mt-1 text-xs text-gray-500">{counters.find(counter => counter.user_id === assignment.contador_user_id)?.nombre_completo || counters.find(counter => counter.user_id === assignment.contador_user_id)?.email || assignment.contador_user_id}</p></div><button type="button" onClick={() => onRemoveAssignment(index)} className="self-start rounded-lg px-3 py-2 text-xs font-bold text-red-600 hover:bg-red-50 sm:self-auto">Quitar</button></div>)}</div>}</div></div><div className="flex justify-end gap-3 border-t border-gray-100 pt-5"><button type="button" onClick={onClose} className="rounded-xl border border-gray-200 bg-white px-4 py-2.5 text-sm font-bold text-gray-700">Cancelar</button><button type="button" disabled={saving || loading || form.assignments.length === 0} onClick={() => void onCreate()} className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-bold text-white disabled:opacity-50">{saving && <Loader2 className="h-4 w-4 animate-spin" />}Crear y asignar</button></div></div></div>;
+  return <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/45 p-4 backdrop-blur-sm"><div className="max-h-[92vh] w-full max-w-4xl overflow-y-auto rounded-2xl bg-white shadow-2xl"><div className="flex items-center justify-between border-b border-gray-100 px-6 py-5"><div><p className="text-xs font-black uppercase tracking-[0.14em] text-indigo-600">{isAppend ? 'Auditoría en curso' : 'Nueva auditoría'}</p><h3 className="mt-1 text-xl font-black text-gray-900">{isAppend ? `Agregar racks a «${auditName}»` : 'Crear fotografía de conteo'}</h3><p className="mt-1 text-sm text-gray-500">{isAppend ? 'Las locaciones nuevas se suman al conteo existente; no se crea otra auditoría.' : 'Selecciona las locaciones y los contadores que participarán en el conteo.'}</p></div><button type="button" onClick={onClose} className="rounded-xl p-2 text-gray-400 hover:bg-gray-100 hover:text-gray-700"><X className="h-5 w-5" /></button></div><div className="space-y-5 p-6">{isAppend ? <div className="rounded-2xl border border-emerald-100 bg-emerald-50/70 px-4 py-3 text-sm text-emerald-800"><strong>Se agregará a la auditoría «{auditName}».</strong> Las locaciones que elijas entrarán como pendientes y el nombre de la auditoría no cambia.</div> : <div className="grid grid-cols-1 gap-4 md:grid-cols-2"><Field label="Nombre de auditoría"><input value={form.name} onChange={event => setCreateAuditFormField(setForm, 'name', event.target.value)} className="field-input" placeholder="Ej. Conteo mensual octubre 2026" /></Field><Field label="Descripción"><textarea value={form.description} onChange={event => setCreateAuditFormField(setForm, 'description', event.target.value)} className="field-input min-h-20 py-3" placeholder="Periodo, turno o notas generales..." /></Field></div>}<div className="rounded-2xl border border-indigo-100 bg-indigo-50/60 p-4"><div className="flex flex-col justify-between gap-3 md:flex-row md:items-center"><div><h4 className="font-black text-indigo-900">Asigna varios racks y locaciones</h4><p className="mt-1 text-xs text-indigo-700">Selecciona un contador una sola vez y agrega locaciones de distintos racks; también puedes combinar locaciones normales y de Kitteo.</p></div><span className="rounded-full bg-white px-3 py-1 text-xs font-bold text-indigo-700">{form.assignments.length} bloques</span></div><div className="mt-4 flex gap-2 rounded-xl bg-white p-1"><button type="button" onClick={() => changeSource('normal')} className={`flex-1 rounded-lg px-3 py-2 text-sm font-bold transition ${source === 'normal' ? 'bg-indigo-600 text-white' : 'text-gray-500 hover:bg-gray-50'}`}>Locaciones normales</button><button type="button" onClick={() => changeSource('kitto')} className={`flex-1 rounded-lg px-3 py-2 text-sm font-bold transition ${source === 'kitto' ? 'bg-violet-600 text-white' : 'text-gray-500 hover:bg-gray-50'}`}>Kitteo</button></div>{loading ? <div className="mt-4 flex items-center gap-2 rounded-xl bg-white p-4 text-sm text-gray-500"><Loader2 className="h-4 w-4 animate-spin" />Cargando locaciones normales y Kitteo...</div> : <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-[.7fr_1fr]"><div><Field label={`Rack de ${source === 'kitto' ? 'Kitteo' : 'locaciones normales'}`}><select value={selectedRack} onChange={event => { setSelectedRack(event.target.value); setSelectedLocationIds([]); }} className="field-input"><option value="">Seleccionar rack</option>{rackOptions.map(rack => <option key={rack} value={rack}>Rack {rack}</option>)}</select></Field><div className="mt-4"><Field label="Contador responsable"><select value={selectedCounter} onChange={event => setSelectedCounter(event.target.value)} className="field-input"><option value="">Seleccionar contador</option>{counters.map(counter => <option key={counter.user_id} value={counter.user_id}>{counter.nombre_completo || counter.email || counter.user_id}</option>)}</select></Field></div></div><div><div className="mb-2 flex items-center justify-between"><label className="field-label">Locaciones a asignar</label>{selectedRack && <div className="flex gap-2"><button type="button" onClick={() => setSelectedLocationIds(rackLocations.map(location => location.id))} className="text-xs font-bold text-indigo-700 hover:underline">Seleccionar todas</button><button type="button" onClick={() => setSelectedLocationIds([])} className="text-xs font-bold text-gray-500 hover:underline">Limpiar</button></div>}</div><div className="max-h-56 overflow-y-auto rounded-xl border border-gray-200 bg-white p-2">{!selectedRack ? <p className="p-4 text-sm text-gray-500">Selecciona un rack para ver sus locaciones.</p> : rackLocations.length === 0 ? <p className="p-4 text-sm text-amber-700">Todas las locaciones de este rack ya están asignadas en esta auditoría.</p> : <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">{rackLocations.map(location => <label key={location.id} className={`flex cursor-pointer items-center gap-2 rounded-lg border px-3 py-2 text-xs transition ${selectedLocationIds.includes(location.id) ? 'border-indigo-200 bg-indigo-50 font-bold text-indigo-700' : 'border-gray-100 hover:bg-gray-50'}`}><input type="checkbox" checked={selectedLocationIds.includes(location.id)} onChange={() => toggleLocation(location.id)} className="h-4 w-4 rounded border-gray-300 text-indigo-600" />{location.location_code}</label>)}</div>}</div><p className="mt-2 text-xs text-gray-500">{selectedLocationIds.length} locaciones seleccionadas{selectedCounterName ? ` · ${selectedCounterName}` : ''}</p><p className="mt-1 text-xs text-indigo-700">Después de agregar, el contador queda seleccionado para continuar con otro rack o Kitteo.</p></div></div>}<div className="mt-4 flex justify-end"><button type="button" disabled={loading || !selectedRack || !selectedCounter || selectedLocationIds.length === 0} onClick={addBlock} className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-bold text-white disabled:cursor-not-allowed disabled:opacity-40"><Plus className="h-4 w-4" />Agregar locaciones al contador</button></div></div><div className="rounded-2xl border border-gray-100 bg-white"><div className="border-b border-gray-100 px-5 py-4"><h4 className="font-black text-gray-900">Bloques asignados</h4><p className="mt-1 text-xs text-gray-500">Una vez agregada una locación, deja de aparecer disponible para otro contador.</p></div>{form.assignments.length === 0 ? <p className="p-5 text-sm text-gray-500">Todavía no hay bloques. Puedes asignar locaciones de varios racks y de Kitteo al mismo contador.</p> : <div className="divide-y divide-gray-100">{form.assignments.map((assignment, index) => <div key={`${assignment.source}-${assignment.rack}-${index}`} className="flex flex-col justify-between gap-3 px-5 py-4 sm:flex-row sm:items-center"><div><div className="flex flex-wrap items-center gap-2"><span className={`rounded-full px-2 py-1 text-[10px] font-black uppercase ${assignment.source === 'kitto' ? 'bg-violet-100 text-violet-700' : 'bg-indigo-100 text-indigo-700'}`}>{assignment.source === 'kitto' ? 'Kitteo' : 'Normal'}</span><span className="font-mono font-bold text-gray-800">Rack {assignment.rack}</span><span className="text-xs text-gray-500">· {assignment.locationIds.length} locaciones</span></div><p className="mt-1 text-xs text-gray-500">{counters.find(counter => counter.user_id === assignment.contador_user_id)?.nombre_completo || counters.find(counter => counter.user_id === assignment.contador_user_id)?.email || assignment.contador_user_id}</p></div><button type="button" onClick={() => onRemoveAssignment(index)} className="self-start rounded-lg px-3 py-2 text-xs font-bold text-red-600 hover:bg-red-50 sm:self-auto">Quitar</button></div>)}</div>}</div></div><div className="flex justify-end gap-3 border-t border-gray-100 pt-5"><button type="button" onClick={onClose} className="rounded-xl border border-gray-200 bg-white px-4 py-2.5 text-sm font-bold text-gray-700">Cancelar</button><button type="button" disabled={saving || loading || form.assignments.length === 0} onClick={() => void onCreate()} className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-4 py-2.5 text-sm font-bold text-white disabled:opacity-50">{saving && <Loader2 className="h-4 w-4 animate-spin" />}{isAppend ? 'Agregar y asignar' : 'Crear y asignar'}</button></div></div></div>;
 }
 
 function setCreateAuditFormField(setForm: React.Dispatch<React.SetStateAction<CreateAuditForm>>, field: 'name' | 'description', value: string) {
